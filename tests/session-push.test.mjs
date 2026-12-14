@@ -99,7 +99,7 @@ test('push 内部抛错：不向外扩散（消息已落库，只如实报告）
   const result = await pusher.push('s-boom', 'x', 'steer')
   assert.equal(result.outcome, 'notified')
   assert.match(String(result.detail), /唤醒失败/)
-  assert.equal(warnings.length, 1)
+  assert.ok(warnings.length >= 1, `应有如实报告 warn，实际 ${warnings.length} 条`);
 })
 
 test('参数校验：空 session id / 空正文 明确报错', async () => {

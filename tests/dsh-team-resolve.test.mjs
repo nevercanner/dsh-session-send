@@ -146,7 +146,9 @@ test('目录存在但没有 package.json：不算命中（避免误认半截目�
       { DSH_HOME: home, DSH_PROFILE: 'desktop', DSH_PROFILE_DIR: undefined, OPENCLAW_DSH_BUS_DSH_TEAM_DIR: undefined },
       async () => findPackageDir(PKG),
     )
-    assert.equal(found, undefined)
+    // 只验证「这个半截目录本身不会被当成命中」；不要断言全局 undefined ——
+    // 本仓库自己的 node_modules 或 createRequire 可能合法找到真实安装的包。
+    assert.notEqual(found, bogus)
   } finally {
     await rm(home, { recursive: true, force: true })
   }

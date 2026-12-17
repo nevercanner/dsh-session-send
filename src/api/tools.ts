@@ -41,12 +41,62 @@ function fail(code: string, message: string): never {
   throw new BusError(code as any, message)
 }
 
+/**
+ * 把旧的 author shorthand 参数表统一成标准 JSON Schema。
+ *
+ * 例：{ to: { type: 'string', required: true, description } }
+ *  →  { type: 'object', properties: { to: { type: 'string', description } }, required: ['to'] }
+ * 已经是标准 JSON Schema（带 type: 'object' 与 properties）的原样返回，幂等。
+ */
+export function normalizeParameters(parameters: Record<string, any> | undefined): Record<string, unknown> {
+  if (parameters && parameters.type === 'object' && parameters.properties && typeof parameters.properties === 'object') {
+    return parameters
+  }
+  const properties: Record<string, unknown> = {}
+  const required: string[] = []
+  for (const [key, raw] of Object.entries(parameters ?? {})) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+    const { required: isRequired, ...rest } = raw as Record<string, unknown>
+    properties[key] = rest
+    if (isRequired === true) required.push(key)
+  }
+  return { type: 'object', properties, ...(required.length > 0 ? { required } : {}) }
+}
+
+/** 从模型常见的同义参数名里取一个字符串正文；空串不算命中。 */
+export function messageBodyOf(args: any): string {
+  for (const key of ['text', 'message', 'content', 'body']) {
+    if (typeof args?.[key] === 'string' && args[key] !== '') return args[key]
+  }
+  if (typeof args?.payload === 'string' && args.payload !== '') return args.payload
+  if (args?.payload && typeof args.payload === 'object') {
+    for (const key of ['text', 'message', 'content', 'body']) {
+      if (typeof args.payload[key] === 'string' && args.payload[key] !== '') return args.payload[key]
+    }
+  }
+  return ''
+}
+
+/** 某些模型会把收件人/回执 id 换个名字发来；只做输入容错，不改动工具对外的权威字段名。 */
+export function firstStringOf(args: any, keys: string[]): string {
+  for (const key of keys) {
+    if (typeof args?.[key] === 'string' && args[key].trim() !== '') return args[key]
+  }
+  return ''
+}
+
 export function registerBusTools(deps: ToolDeps): Array<() => void> {
   const { bus, tools } = deps
   const dispose: Array<() => void> = []
   const register = (definition: ToolDefinition): void => {
     try {
-      const off = tools.register(definition)
+      // DSH 0.3.x 把 definition.parameters 直接当作给模型的 JSON Schema 发出。
+      // 本文件历史上用的是 author shorthand（{ to: { type, required: true } }）；
+      // 宿主不再替你包成 { type: 'object', properties, required } 时，模型看到的
+      // 只是一张松散属性表，于是会猜成 message/content/payload 等别名，工具却只读
+      // args.text/args.to —— 表现为「参数疑似被吞」。注册前统一转成标准 JSON Schema。
+      const normalized = { ...definition, parameters: normalizeParameters(definition.parameters) }
+      const off = tools.register(normalized)
       if (typeof off === 'function') dispose.push(off)
     } catch (error) {
       deps.logger?.warn?.(`[dsh-session-send] 注册工具 ${definition.name} 失败：${String(error)}`)
@@ -109,9 +159,9 @@ export function registerBusTools(deps: ToolDeps): Array<() => void> {
       const deliveryMode = normalizeDeliveryMode(args?.deliveryMode)
       const request: SendRequest = {
         from,
-        to: String(args?.to ?? ''),
+        to: firstStringOf(args, ['to', 'recipient', 'target', 'sessionId']),
         kind: normalizeKind(args?.kind),
-        payload: { text: String(args?.text ?? ''), data: args?.data },
+        payload: { text: messageBodyOf(args), data: args?.data },
         replyTo: typeof args?.replyTo === 'string' && args.replyTo.trim() !== '' ? args.replyTo.trim() : undefined,
         meta: { deliveryMode, fromName: exec?.agent?.session?.header?.title ?? undefined },
       }
@@ -256,7 +306,7 @@ export function registerBusTools(deps: ToolDeps): Array<() => void> {
       render: (_args, value: any) => text(`dsh_bus_reply: → ${value?.to ?? '?'} id=${value?.messageId ?? '?'}`),
     },
     async execute(args: any, exec: any) {
-      const replyTo = String(args?.replyTo ?? '').trim()
+      const replyTo = firstStringOf(args, ['replyTo', 'reply_to', 'replyId', 'inReplyTo']).trim()
       if (replyTo === '') fail('E_REPLY_TARGET_MISSING', 'dsh_bus_reply 需要 replyTo')
       const original = await bus.history({ limit: 1000 }, exec)
       const target = original.find((message) => message.id === replyTo)
@@ -269,7 +319,7 @@ export function registerBusTools(deps: ToolDeps): Array<() => void> {
           from,
           to: target.fromId,
           kind: 'response',
-          payload: { text: String(args?.text ?? ''), data: args?.data },
+          payload: { text: messageBodyOf(args), data: args?.data },
           replyTo,
         },
         exec,

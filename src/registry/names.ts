@@ -83,6 +83,48 @@ export async function readNames(projectRoot: string): Promise<NameRegistry> {
 }
 
 /**
+ * 派生显示名：侧边栏给「没报名也没 title」的会话生成的可读标签。
+ * 两种形状：
+ *   · "# session-784653d9-2d1d-4c3b-b1af-7e966b (1)" —— 未报名标记 + 截断 id + 副本序号
+ *   · "11-08 15:49 · e9f8dca" —— 「日期时间 · id 尾段」
+ * 这类名字**设计上不可寻址**（send 工具的错误文案里明确写了），
+ * 却能被 dsh_bus_register 原样写进名册 —— 于是名册里出现永远发不出去
+ * 的「名字」，还和真名撞出歧义（真实事故：两个会话分别报名了
+ * "# session-784653d9... (1)" 与 "# # session-784653d9... (1)"）。
+ */
+export function isDerivedDisplayName(name: string): boolean {
+  const s = String(name ?? '').trim()
+  if (s === '') return false
+  if (s.startsWith('#')) return true // 侧边栏「未报名」标记前缀
+  if (/^\d{2}-\d{2} \d{2}:\d{2} · [0-9a-f]{6,8}$/.test(s)) return true // 时间 + id 尾段
+  return false
+}
+
+/** 名字不合法（写入被拒绝）。code 与工具错误码一致，便于上层映射。 */
+export class NameValidationError extends Error {
+  code = 'E_INVALID_NAME' as const
+  constructor(reason: string) {
+    super(`名字不合法：${reason}`)
+    this.name = 'NameValidationError'
+  }
+}
+
+/**
+ * 名字合法性校验（写入前的唯一闸门）。空串合法 —— 那是「清除登记」。
+ * 名字等于会话 id 也放行（兜底自注册常见且无害），只拦派生显示名。
+ */
+export function assertRegisterableName(name: string): void {
+  const s = String(name ?? '').trim()
+  if (s === '') return
+  if (isDerivedDisplayName(s)) {
+    throw new NameValidationError(
+      `"${s}" 是侧边栏派生显示名，设计上不可寻址（不能用来 dsh_bus_send）。` +
+        `请给一个会话真正起的好名字，如 "管线维护"。`,
+    )
+  }
+}
+
+/**
  * 写入一个会话的名字（原子替换）。
  *
  * @param projectRoot 项目根
@@ -97,6 +139,7 @@ export async function writeName(
 ): Promise<NameRegistry> {
   const id = String(sessionId ?? '').trim()
   if (id === '') throw new Error('缺少 session id')
+  assertRegisterableName(name)
   const registry = await readNames(projectRoot)
   const trimmed = String(name ?? '').trim()
   if (trimmed === '') {

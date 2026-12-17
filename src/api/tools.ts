@@ -15,7 +15,7 @@
 import type { BusService } from './service.ts'
 import { BusError, type BusKind, type SendRequest } from '../types.ts'
 import { asToolResult } from './json-safe.ts'
-import { writeName, readNames, readClaims, writeClaim } from '../registry/names.ts'
+import { writeName, readNames, readClaims, writeClaim, assertRegisterableName } from '../registry/names.ts'
 
 export interface ToolDeps {
   bus: BusService
@@ -347,7 +347,8 @@ export function registerBusTools(deps: ToolDeps): Array<() => void> {
       'Two forms: `{ name: "管线维护" }` names YOUR OWN session; ' +
       '`{ entries: { "<session id>": "<name>", ... } }` names several at once ' +
       '(useful for setting up a whole project in one call). ' +
-      'Pass an empty name to clear a registration.',
+      'Pass an empty name to clear a registration. ' +
+      'Names that look like sidebar display labels ("# session-xxx (1)" or "11-08 15:49 · e9f8dca") are rejected — they are derived display names and cannot be addressed.',
     parameters: {
       name: {
         type: 'string',
@@ -415,14 +416,20 @@ export function registerBusTools(deps: ToolDeps): Array<() => void> {
         // 调用者自己从头到尾没进名册 —— 批量表单天然不含"我"。
         const selfName = typeof args?.selfName === 'string' ? args.selfName.trim() : undefined
         if (selfName !== undefined && selfName !== '' && callerId !== '') {
-          const names = await writeName(runtime.projectRoot, callerId, selfName)
-          applied.push({
-            sessionId: callerId,
-            name: selfName,
-            cleared: false,
-            self: true,
-            total: Object.keys(names).length,
-          })
+          // 派生显示名（"# session-xxx (1)" / "11-08 15:49 · e9f8dca"）不可寻址，
+          // 写进名册只会制造永远发不出去的名字 —— 在入口就拒绝。
+          try {
+            const names = await writeName(runtime.projectRoot, callerId, selfName)
+            applied.push({
+              sessionId: callerId,
+              name: selfName,
+              cleared: false,
+              self: true,
+              total: Object.keys(names).length,
+            })
+          } catch (error) {
+            rejected.push({ sessionId: callerId, reason: error instanceof Error ? error.message : String(error) })
+          }
         }
 
         for (const [rawId, rawName] of Object.entries(args.entries as Record<string, unknown>)) {
@@ -439,13 +446,33 @@ export function registerBusTools(deps: ToolDeps): Array<() => void> {
             rejected.push({ sessionId, reason: '不属于本项目' })
             continue
           }
-          const names = await writeName(runtime.projectRoot, sessionId, name)
-          applied.push({
-            sessionId,
-            name: name === '' ? undefined : name,
-            cleared: name === '',
-            total: Object.keys(names).length,
-          })
+          // 名字合法性：派生显示名（"# session-xxx (1)" / "11-08 15:49 · e9f8dca"）
+          // 不可寻址，写进名册只会制造垃圾条目 —— 拒绝并说明原因。
+          if (name !== '') {
+            try {
+              assertRegisterableName(name)
+            } catch (error) {
+              rejected.push({
+                sessionId,
+                reason: error instanceof Error ? error.message : String(error),
+              })
+              continue
+            }
+          }
+          try {
+            const names = await writeName(runtime.projectRoot, sessionId, name)
+            applied.push({
+              sessionId,
+              name: name === '' ? undefined : name,
+              cleared: name === '',
+              total: Object.keys(names).length,
+            })
+          } catch (error) {
+            rejected.push({
+              sessionId,
+              reason: error instanceof Error ? error.message : String(error),
+            })
+          }
         }
         const finalNames = await readNames(runtime.projectRoot)
         // 调用者自己有没有名字？没有就明确警告，别让它以为自己也登记了。
@@ -486,18 +513,39 @@ export function registerBusTools(deps: ToolDeps): Array<() => void> {
         fail('E_TARGET_NOT_FOUND', `会话 ${target} 不属于本项目，不能在这里登记名字`)
       }
 
-      const names = await writeName(runtime.projectRoot, target, requested)
-      // 回读校验：写完必须能读到，否则说明写盘失败 —— 不能只看返回值就报告成功。
-      const verify = await readNames(runtime.projectRoot)
-      const persisted = requested === '' ? verify[target] === undefined : verify[target]?.name === requested
-      return asToolResult({
-        sessionId: target,
-        name: requested === '' ? undefined : requested,
-        cleared: requested === '',
-        persisted,
-        total: Object.keys(verify).length,
-        projectRoot: runtime.projectRoot,
-      })
+      // 名字合法性：派生显示名（"# session-xxx (1)" / "11-08 15:49 · e9f8dca"）
+      // 设计上不可寻址 —— 拒绝，别让垃圾名字进名册。
+      if (requested !== '') {
+        try {
+          assertRegisterableName(requested)
+        } catch (error) {
+          fail(
+            'E_INVALID_NAME',
+            error instanceof Error ? error.message : String(error),
+          )
+        }
+      }
+
+      try {
+        const names = await writeName(runtime.projectRoot, target, requested)
+        // 回读校验：写完必须能读到，否则说明写盘失败 —— 不能只看返回值就报告成功。
+        const verify = await readNames(runtime.projectRoot)
+        const persisted =
+          requested === '' ? verify[target] === undefined : verify[target]?.name === requested
+        return asToolResult({
+          sessionId: target,
+          name: requested === '' ? undefined : requested,
+          cleared: requested === '',
+          persisted,
+          total: Object.keys(verify).length,
+          projectRoot: runtime.projectRoot,
+        })
+      } catch (error) {
+        fail(
+          'E_INVALID_NAME',
+          error instanceof Error ? error.message : String(error),
+        )
+      }
     },
   })
 

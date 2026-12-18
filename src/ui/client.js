@@ -146,6 +146,10 @@ window.__ModuleLoader__.load({
     function menuLabel(state, projectName, busy) {
       if (busy) return '会话总线：切换中…'
       if (state === undefined) return '会话总线：状态未知'
+      // null = whoami 成功但没定位到该项目目录（区别于「读不到状态」）。
+      // 必须显式分支：state 为 null 时取 state.enabled 会抛 TypeError，
+      // 渲染崩溃被 slot 吞掉后，行就停在「状态未知」上不再更新（真实症状）。
+      if (state === null) return '会话总线：无法定位项目'
       const action = state.enabled ? '关闭' : '开启'
       const where = projectName ? `「${projectName}」` : '本项目'
       return `会话总线：${action}${where}`
@@ -188,6 +192,13 @@ window.__ModuleLoader__.load({
             if (!alive) return
             setProjectRoot(typeof body?.projectRoot === 'string' ? body.projectRoot : undefined)
             setState(body?.project ?? null)
+            // whoami 成功但没定位到项目目录时，host 会带回 reason ——
+            // 摆到 title 上，让人能分清「网络失败」与「这个会话找不到项目」。
+            if (body?.projectRoot === undefined && typeof body?.reason === 'string' && body.reason !== '') {
+              setError(body.reason)
+            } else if (body?.projectRoot !== undefined) {
+              setError('')
+            }
           })
           .catch((caught) => {
             if (alive) {
@@ -217,7 +228,7 @@ window.__ModuleLoader__.load({
       }
 
       const projectName = projectRoot === undefined ? '' : (projectRoot.split(/[\\/]/).filter(Boolean).pop() ?? '')
-      const dotState = state === undefined ? 'unknown' : state.enabled ? 'on' : 'off'
+      const dotState = state === undefined || state === null ? 'unknown' : state.enabled ? 'on' : 'off'
       const disabled = projectRoot === undefined || busy
       const title = error !== '' ? error : projectRoot === undefined ? '无法定位该会话所属项目' : undefined
 

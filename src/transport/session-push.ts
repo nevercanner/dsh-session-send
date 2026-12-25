@@ -123,6 +123,12 @@ export class SessionPusher {
       }
     }
 
+    // ── 归档会话门禁（宿主 archived-session-gate）────────────────────────
+    // live/idle 的目标也可能处于「归档」状态：inbox 照收，但宿主 agent/pre-step
+    // 会 reject，turn 立刻以 {kind:'blocked'} 结束且不请求模型 —— 发送方看到
+    // steered/queued 假成功，对方却一动不动。投递前发现归档就显式解档并如实回报。
+    const archive = this.unarchiveIfNeeded(target)
+
     const message = await this.buildMessage(text, target, options.sender)
     try {
       const suffix = resumed ? '（已冷启动该会话）' : ''
@@ -130,7 +136,7 @@ export class SessionPusher {
         // 不唤醒：只放进收件箱，等它下一次自己开始一轮时看到。
         if (typeof agent.inject === 'function') agent.inject(message)
         else agent.send(message, 'next-step', false)
-        return { live: true, outcome: 'notified', targetId: target, detail: `已注入收件箱，未唤醒目标${suffix}` }
+        return { live: true, outcome: 'notified', targetId: target, detail: `已注入收件箱，未唤醒目标${suffix}${archive.detail ? `；${archive.detail}` : ''}` }
       }
 
       // ── 冷启动后的特殊处理 ──
@@ -146,7 +152,7 @@ export class SessionPusher {
         if (mode === 'notify') {
           if (typeof agent.inject === 'function') agent.inject(message)
           else agent.send(message, 'next-step', false)
-          return { live: true, outcome: 'notified', targetId: target, detail: '已冷启动该会话，消息放入收件箱但未唤醒' }
+          return { live: true, outcome: 'notified', targetId: target, detail: `已冷启动该会话，消息放入收件箱但未唤醒${archive.detail ? `；${archive.detail}` : ''}` }
         }
         if (typeof agent.followup === 'function') agent.followup(message)
         else agent.send(message, 'next-turn', true)
@@ -154,26 +160,27 @@ export class SessionPusher {
         // 冷启动后的驱动是不稳定的：wakeDriver 可能在过渡态只设 wakeRequested。
         // 所以轮询重试几次 —— 每次只在真正 idle 时才会生效，因此是安全的。
         const woken = await this.wakeUntilIdle(agent)
+        const archiveNote = archive.detail === undefined ? '' : `；${archive.detail}`
         return {
           live: true,
           outcome: 'queued',
           targetId: target,
-          detail: woken
+          detail: (woken
             ? '已冷启动该会话并作为下一轮投递（已唤醒）'
-            : '已冷启动该会话，消息在队列中（唤醒未生效，等它下次活动时取走）',
+            : '已冷启动该会话，消息在队列中（唤醒未生效，等它下次活动时取走）') + archiveNote,
         }
       }
 
       if (mode === 'followup') {
         if (typeof agent.followup === 'function') agent.followup(message)
         else agent.send(message, 'next-turn', true)
-        return { live: true, outcome: 'queued', targetId: target, detail: `已作为下一轮入队并唤醒${suffix}` }
+        return { live: true, outcome: 'queued', targetId: target, detail: `已作为下一轮入队并唤醒${suffix}${archive.detail ? `；${archive.detail}` : ''}` }
       }
 
       // steer：注入并唤醒。运行中的目标在下一个 step 边界看到。
       if (typeof agent.steer === 'function') agent.steer(message)
       else agent.send(message, 'next-step', true)
-      return { live: true, outcome: 'steered', targetId: target, detail: `已注入并唤醒目标${suffix}` }
+      return { live: true, outcome: 'steered', targetId: target, detail: `已注入并唤醒目标${suffix}${archive.detail ? `；${archive.detail}` : ''}` }
     } catch (error) {
       // 唤醒失败不代表消息丢了（已落库），如实报告。
       this.options.logger?.warn?.(`[dsh-session-send] 推送到 ${target} 失败：${String(error)}`)
@@ -181,7 +188,7 @@ export class SessionPusher {
         live: true,
         outcome: 'notified',
         targetId: target,
-        detail: `唤醒失败，消息已落库：${String(error)}`,
+        detail: `唤醒失败，消息已落库：${String(error)}${archive.detail ? `；${archive.detail}` : ''}`,
       }
     }
   }
@@ -280,6 +287,60 @@ export class SessionPusher {
       }
     }
     return false
+  }
+
+  /**
+   * 目标（或其 subagent 祖先）被归档时，通过宿主 workspaceRegistry.unarchiveSession 持久解档。
+   * 不触碰宿主则不改；解档失败只告警，不阻断消息投递（消息已落库，仍可能后续被取走）。
+   */
+  private unarchiveIfNeeded(sessionId: string): { archived: boolean; unarchived: boolean; detail?: string } {
+    try {
+      const ctx = this.options.ctx as any
+      const registry = ctx?.get?.('workspaceRegistry') ?? ctx?.workspaceRegistry
+      const archivedIds = registry?.archivedSessionIds
+      if (!Array.isArray(archivedIds)) return { archived: false, unarchived: false }
+
+      const sessions = ctx?.get?.('sessions') ?? ctx?.sessions
+      const visited = new Set<string>()
+      let archivedId: string | undefined
+      let header = this.agentOf(sessionId)?.session?.header ?? sessions?.get?.(sessionId)?.header
+      while (header?.id !== undefined && !visited.has(header.id)) {
+        if (archivedIds.includes(header.id)) {
+          archivedId = header.id
+          break
+        }
+        visited.add(header.id)
+        if (header.origin !== 'subagent' || header.parentSession === undefined) break
+        header = sessions?.get?.(header.parentSession)?.header
+      }
+      if (archivedId === undefined) {
+        if (archivedIds.includes(sessionId)) archivedId = sessionId
+        else return { archived: false, unarchived: false }
+      }
+
+      if (typeof registry.unarchiveSession !== 'function') {
+        return {
+          archived: true,
+          unarchived: false,
+          detail: '目标会话已归档，宿主未提供 workspaceRegistry.unarchiveSession；消息已入箱但会被门禁 blocked，请先解档',
+        }
+      }
+      const result = registry.unarchiveSession(archivedId)
+      if (result && typeof result.then === 'function') {
+        result.then(
+          () => undefined,
+          (error: unknown) =>
+            this.options.logger?.warn?.(
+              `[dsh-session-send] 解档 ${archivedId} 失败：${String(error)}`,
+            ),
+        )
+      }
+      this.options.logger?.info?.(`[dsh-session-send] 已解档归档会话 ${archivedId}（目标 ${sessionId}）`)
+      return { archived: true, unarchived: true, detail: `已自动解档会话 ${archivedId}` }
+    } catch (error) {
+      this.options.logger?.warn?.(`[dsh-session-send] 归档检查失败：${String(error)}`)
+      return { archived: false, unarchived: false }
+    }
   }
 
   private agentOf(sessionId: string): any {

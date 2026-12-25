@@ -41,6 +41,14 @@ The host implementation of `agent.steer()` is `this.inbox.splice(target, Infinit
 plus `wakeDriver()` — it appends directly to the target session's own inbox with **no parent/child check**.
 That is why N independent, peer-level sessions can message each other freely; nobody has to be anyone's subagent.
 
+### When the target is archived
+
+A live/idle session can still be **archived** in the host's workspace registry. In that state the inbox accepts
+the message and the host immediately ends the turn as `blocked` at `agent/pre-step` without calling the model —
+the old `steered`/`queued` receipt was a false success. The sender now checks the archive lineage before
+delivery, calls `workspaceRegistry.unarchiveSession` when needed, and reports `已自动解档会话 …` in
+`deliveries[].detail`. If the host does not expose that API, the receipt explicitly says the message will be blocked.
+
 ### When the target is not in this process
 
 The message is still persisted. It is delivered when the target session is opened again, and can be

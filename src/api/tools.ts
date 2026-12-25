@@ -114,6 +114,8 @@ export function registerBusTools(deps: ToolDeps): Array<() => void> {
       'The target session actually receives the text as a user message and starts working: ' +
       'deliveryMode=steer (default) injects at the next step of a running turn; ' +
       'followup queues it as the next turn; notify only deposits it without waking. ' +
+      'If the target session is archived by the host, it is unarchived before delivery so the ' +
+      'host archived-session-gate does not silently block the turn (the receipt reports this). ' +
       'If the target is not currently open in this process the message is still stored durably ' +
       'and it will pick it up via dsh_bus_inbox when reopened. ' +
       'A missing or ambiguous target raises an explicit error (never silently dropped). ' +

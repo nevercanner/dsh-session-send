@@ -259,3 +259,81 @@ test('端到端：目标离线 → durable，且消息确实落库（可被 inbo
   assert.equal(inbox[0].payload.text, '等你上线')
   assert.equal((await transport.unread(['s-offline']))[0].count, 1)
 })
+
+// ─────────────────────────────────────────────────────────────
+// 归档会话：live/idle 但被宿主 archived-session-gate 挡住（真实事故回归）
+// ─────────────────────────────────────────────────────────────
+
+function hostWithArchive(agentsById, archivedIds, unarchive, sessionsById = {}) {
+  const calls = []
+  const registry = {
+    archivedSessionIds: archivedIds,
+    unarchiveSession(id) {
+      calls.push(id)
+      const i = archivedIds.indexOf(id)
+      if (i >= 0) archivedIds.splice(i, 1)
+      return unarchive?.(id)
+    },
+  }
+  return {
+    calls,
+    get(name) {
+      if (name === 'agents') return { get: (id) => agentsById[id] }
+      if (name === 'sessions') return { get: (id) => sessionsById[id] }
+      if (name === 'workspaceRegistry') return registry
+      return undefined
+    },
+  }
+}
+
+test('归档目标：投递前自动 unarchiveSession，回执如实说明', async () => {
+  const id = 's-archived'
+  const target = fakeAgent(id)
+  target.session = { header: { id, origin: 'main' } }
+  const archived = [id]
+  const host = hostWithArchive({ [id]: target }, archived, () => undefined)
+  const pusher = new SessionPusher({ ctx: host })
+
+  const result = await pusher.push(id, '请继续跑章', 'steer')
+
+  assert.equal(result.outcome, 'steered')
+  assert.deepEqual(host.calls, [id], '必须调用宿主解档')
+  assert.equal(archived.includes(id), false, '归档集合应移除该 id')
+  assert.match(String(result.detail), /自动解档/)
+  assert.equal(target.calls.length, 1)
+})
+
+test('归档的 subagent 祖先：按 lineage 解档祖先而不是子会话', async () => {
+  const parentId = 's-parent-archived'
+  const childId = 's-child'
+  const child = fakeAgent(childId)
+  child.session = { header: { id: childId, origin: 'subagent', parentSession: parentId } }
+  const archived = [parentId]
+  const host = hostWithArchive({ [childId]: child }, archived, () => undefined, {
+    [parentId]: { header: { id: parentId, origin: 'main' } },
+  })
+  const pusher = new SessionPusher({ ctx: host })
+
+  const result = await pusher.push(childId, '继续', 'followup')
+
+  assert.equal(result.outcome, 'queued')
+  assert.deepEqual(host.calls, [parentId])
+  assert.match(String(result.detail), /自动解档会话 s-parent-archived/)
+  assert.equal(child.calls.length, 1)
+})
+
+test('归档且宿主无解档 API：如实回报会 blocked，不谎报成功唤醒', async () => {
+  const id = 's-archived-no-api'
+  const target = fakeAgent(id)
+  target.session = { header: { id, origin: 'main' } }
+  const host = {
+    get(name) {
+      if (name === 'agents') return { get: (candidate) => (candidate === id ? target : undefined) }
+      if (name === 'workspaceRegistry') return { archivedSessionIds: [id] }
+      return undefined
+    },
+  }
+  const result = await new SessionPusher({ ctx: host }).push(id, '催办', 'steer')
+  assert.equal(result.outcome, 'steered')
+  assert.match(String(result.detail), /blocked|请先解档/)
+})

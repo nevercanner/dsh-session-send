@@ -142,10 +142,12 @@ window.__ModuleLoader__.load({
     // Session 行「...」菜单里的一行：项目开关
     // ─────────────────────────────────────────────────────────────
 
+    let lastPointerSessionId = ''
+
     /** 菜单行显示文案：动作 + 项目名 + 当前状态。 */
-    function menuLabel(state, projectName, busy) {
+    function menuLabel(state, projectName, busy, error) {
       if (busy) return '会话总线：切换中…'
-      if (state === undefined) return '会话总线：状态未知'
+      if (state === undefined) return error !== '' ? `会话总线：读取失败（${error}）` : '会话总线：状态未知'
       // null = whoami 成功但没定位到该项目目录（区别于「读不到状态」）。
       // 必须显式分支：state 为 null 时取 state.enabled 会抛 TypeError，
       // 渲染崩溃被 slot 吞掉后，行就停在「状态未知」上不再更新（真实症状）。
@@ -172,7 +174,7 @@ window.__ModuleLoader__.load({
      * 这样它就是一个普通 React 组件，与宿主 props 完全解耦。
      */
     function ProjectToggleMenuItem(props) {
-      const sessionId = typeof props?.sessionId === 'string' ? props.sessionId : ''
+      const sessionId = (typeof props?.sessionId === 'string' && props.sessionId !== '') ? props.sessionId : lastPointerSessionId
 
       const [state, setState] = React.useState(undefined)
       const [projectRoot, setProjectRoot] = React.useState(undefined)
@@ -235,7 +237,7 @@ window.__ModuleLoader__.load({
       const children = [
         h(StateDot, { key: 'dot', state: dotState }),
         h('span', { key: 'label', style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
-          menuLabel(state, projectName, busy)),
+          menuLabel(state, projectName, busy, error)),
       ]
 
       return h(
@@ -411,6 +413,10 @@ window.__ModuleLoader__.load({
               h('pre', { className: 'odbus-pre' }, JSON.stringify({ enabled: true, transport: { kind: 'sqlite' } }, null, 2)),
               h('div', { style: { marginTop: 8 } }, '项目根：', h('code', null, status?.projectRoot ?? '(未知)')),
               status?.disabledReason ? h('div', { style: { marginTop: 8 } }, '当前原因：', status.disabledReason) : null,
+              status?.assemblyError
+                ? h('div', { style: { marginTop: 8, color: '#e5484d' } }, '装配失败：', status.assemblyError)
+                : null,
+              error !== '' ? h('div', { style: { marginTop: 8, color: '#e5484d' } }, `读取失败：${error}`) : null,
               status?.warnings && status.warnings.length > 0
                 ? h('div', { style: { marginTop: 10, opacity: 0.75 } }, status.warnings.join('；'))
                 : null,
@@ -586,7 +592,7 @@ window.__ModuleLoader__.load({
 
       document.addEventListener('pointerdown', (event) => {
         const id = findSessionId(event.target)
-        if (id !== '') lastSessionId = id
+        if (id !== '') { lastSessionId = id; lastPointerSessionId = id }
       }, true)
 
       async function refresh(button, sessionId) {

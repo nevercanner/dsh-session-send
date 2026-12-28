@@ -66,6 +66,8 @@ export class BusService {
   private readonly logger?: { info?(message: string): void; warn?(message: string): void }
   /** 正在切换时挡住并发切换，避免两个按钮各建一份 runtime。 */
   private switching: Promise<unknown> | undefined
+  /** 装配失败的原因：UI 必须能看到它，否则「未装配」对用户就是个无解释的哑状态。 */
+  private lastAssemblyError: string | undefined
 
   constructor(options: {
     factory?: RuntimeFactory
@@ -108,7 +110,15 @@ export class BusService {
 
   async mount(runtime: BusRuntime): Promise<void> {
     this.runtime = runtime
+    this.lastAssemblyError = undefined
     await runtime.transport.init()
+  }
+
+  /** 装配失败时记录原因，status() 会把它带给 UI。 */
+  noteAssemblyError(error: unknown): void {
+    this.lastAssemblyError = error instanceof Error
+      ? `${error.name}: ${error.message}`
+      : String(error)
   }
 
   async unmount(): Promise<void> {
@@ -153,7 +163,13 @@ export class BusService {
   /** 运行时状态快照（不含消息体）。 */
   status(): Record<string, unknown> {
     const runtime = this.runtime
-    if (runtime === undefined) return { mounted: false, enabled: false }
+    if (runtime === undefined) {
+      return {
+        mounted: false,
+        enabled: false,
+        ...(this.lastAssemblyError === undefined ? {} : { assemblyError: this.lastAssemblyError }),
+      }
+    }
     return {
       mounted: true,
       enabled: runtime.config.enabled,

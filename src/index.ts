@@ -255,6 +255,7 @@ export async function apply(ctx: any, config: PluginConfig = {}): Promise<void> 
     await service.mount(initial)
   } catch (error) {
     // 装配失败不该拖垮宿主：记录并保持「未装配」状态，UI 上显示原因。
+    service.noteAssemblyError(error)
     logger.warn(`[dsh-session-send] 装配失败：${String(error)}`)
     return
   }

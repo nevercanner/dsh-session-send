@@ -132,3 +132,38 @@ test('失败的那条返回可调用的 dispose（调用不抛）', () => {
   assert.equal(typeof failed.dispose, 'function')
   assert.doesNotThrow(() => failed.dispose())
 })
+
+test('DSH 0.4+：Connection 无 requestRejection 时按准入 Peer 放行，不再自拦成 503', async () => {
+  const ws = makeWebServer()
+  // 0.4.0-rc.1 的 Connection 已移除 requestRejection；鉴权改由 WebServer 默认 auth:'required' 完成，
+  // 通过准入的请求把 Peer 作为第三参传给 handler。
+  const ctx = {
+    get: (name) => (name === 'webServer' ? ws : name === 'connection' ? {} : undefined),
+  }
+  registerBusRoutes({ bus: fakeBus, control: fakeControl, ctx, logger: { warn: () => {} } })
+
+  const call = async (peer) => {
+    let status = 0
+    let text = ''
+    const req = { method: 'GET', url: 'http://x/plugins/dsh-session-send/agents', headers: {} }
+    const res = {
+      writeHead(code) {
+        status = code
+      },
+      end(body) {
+        text = body
+      },
+    }
+    await ws.table.get('/plugins/dsh-session-send/agents')(req, res, peer)
+    return { status, text }
+  }
+
+  const admitted = await call({ principal: { id: 'local' } })
+  assert.equal(admitted.status, 200)
+  assert.equal(JSON.parse(admitted.text).enabled, false)
+
+  // 没有经过宿主准入（没有 Peer）时仍要保守拒绝
+  const anonymous = await call(undefined)
+  assert.equal(anonymous.status, 503)
+  assert.equal(JSON.parse(anonymous.text).error.message, 'authentication unavailable')
+})

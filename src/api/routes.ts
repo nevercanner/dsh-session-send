@@ -2,8 +2,11 @@
  * HTTP 路由：给侧栏 UI 用。
  *
  * 挂在宿主 `ctx.webServer`（见 cordis_inspect `webServer.register`），全部为已鉴权路由：
- * 裸 WebServer 路由不继承 Connection 的鉴权栅栏，所以这里自己做一次
- * `ctx.connection.requestRejection(req)`（与 dsh-agent-teams 的 authenticatedWebRoutes 同款做法）。
+ * - 旧宿主（DSH < 0.4）：裸 WebServer 路由不继承 Connection 的鉴权栅栏，这里自己做一次
+ *   `ctx.connection.requestRejection(req)`（与 dsh-agent-teams 的 authenticatedWebRoutes 同款做法）。
+ * - 新宿主（DSH >= 0.4）：Connection 移除了 `requestRejection`，WebServer 默认 `auth: 'required'`
+ *   并在进入 handler 前通过 `webserver/authorize` 完成准入、把 Peer 作为第三个参数传入。
+ *   这时不能再调 `requestRejection`（旧代码会抛错被吞成 503 authentication unavailable）。
  *
  * 路由表：
  *   GET  /plugins/dsh-session-send/status      装配/开关/兼容性诊断（含未开启原因）
@@ -49,13 +52,20 @@ interface RouteResponse {
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
 
-/** 鉴权栅栏：与 dsh-agent-teams/lib/web-routes.js 的 authenticatedWebRoutes 行为一致。 */
-function rejectionOf(ctx: any, req: RouteRequest): number | undefined {
+/**
+ * 鉴权栅栏（兼容新旧宿主）：
+ * - 旧宿主：`connection.requestRejection(req)` 有返回 → 用它（undefined 表示放行）。
+ * - 新宿主：Connection 已移除 `requestRejection`，WebServer 默认 `auth: 'required'`，
+ *   未通过准入的请求到不了 handler；通过时把准入后的 Peer 作为第三个参数传入。
+ */
+function rejectionOf(ctx: any, req: RouteRequest, peer?: unknown): number | undefined {
   try {
     const connection = resolveService<any>(ctx, 'connection')
-    if (connection === undefined) return 503
-    const rejection = connection.requestRejection(req)
-    return rejection === undefined ? undefined : rejection
+    if (connection !== undefined && typeof connection.requestRejection === 'function') {
+      const rejection = connection.requestRejection(req)
+      return rejection === undefined ? undefined : rejection
+    }
+    return peer === undefined ? 503 : undefined
   } catch {
     return 503
   }
@@ -162,8 +172,8 @@ export function registerBusRoutes(deps: RouteDeps): Array<{ path: string; dispos
       return webServer.register({
         kind: 'exact',
         path,
-        handler: async (req: any, res: any) => {
-          const rejection = rejectionOf(ctx, req)
+        handler: async (req: any, res: any, peer?: unknown) => {
+          const rejection = rejectionOf(ctx, req, peer)
           if (rejection !== undefined) {
             sendJson(res, rejection, { error: { code: 'E_AUTH', message: rejection === 503 ? 'authentication unavailable' : 'unauthorized' } })
             return
